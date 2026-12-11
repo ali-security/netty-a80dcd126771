@@ -36,6 +36,8 @@ import java.util.zip.GZIPOutputStream;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertThrows;
+import static org.junit.jupiter.api.Assertions.assertTrue;
+import static org.mockito.Mockito.mock;
 
 /**
  * Tests that the decompressed buffers produced by {@link DelegatingDecompressorFrameListener} are always released,
@@ -111,6 +113,47 @@ public class DelegatingDecompressorFrameListenerTest {
             }
         };
         assertDecompressedBufferReleased(delegate);
+    }
+
+    /**
+     * A remote peer that keeps sending {@code DATA} frames for a stream whose decompressor was closed
+     * already must not be able to leak the {@link ByteBuf} of each of these frames. Before the fix the
+     * buffer was retained before {@link EmbeddedChannel#writeInbound(Object...)} detected the closed
+     * channel, and the extra reference was never given back.
+     */
+    @Test
+    public void testDataFrameAfterDecompressorWasClosedDoesNotLeak() throws Exception {
+        // Set the flow controller before the listener wraps it.
+        connection.local().flowController(mock(Http2LocalFlowController.class));
+        final DelegatingDecompressorFrameListener listener =
+                new DelegatingDecompressorFrameListener(connection, new Http2FrameAdapter(), 0);
+        Http2Headers headers = new DefaultHttp2Headers()
+                .set(HttpHeaderNames.CONTENT_ENCODING, HttpHeaderValues.GZIP);
+        listener.onHeadersRead(ctx, STREAM_ID, headers, 0, false);
+
+        // Terminating the stream will finish() (and so close) the EmbeddedChannel that is used for
+        // the decompression, while the stream itself is still known by the connection.
+        ByteBuf data = Unpooled.wrappedBuffer(gzip("hello"));
+        try {
+            listener.onDataRead(ctx, STREAM_ID, data, 0, true);
+        } finally {
+            assertTrue(data.release());
+        }
+
+        // Now "keep sending" DATA for the very same stream.
+        final ByteBuf leakCandidate = Unpooled.wrappedBuffer(gzip("world"));
+        assertThrows(Http2Exception.class, new Executable() {
+            @Override
+            public void execute() throws Throwable {
+                listener.onDataRead(ctx, STREAM_ID, leakCandidate, 0, false);
+            }
+        });
+        // The frame reader owns exactly one reference; if the listener retained the buffer without
+        // handing the reference over to the decompressor pipeline the refCnt would be 2 by now and
+        // the release below would not free the (direct) memory.
+        assertEquals(1, leakCandidate.refCnt());
+        assertTrue(leakCandidate.release());
+        assertEquals(0, leakCandidate.refCnt());
     }
 
     private void assertDecompressedBufferReleased(Http2FrameListener delegate) throws Exception {
